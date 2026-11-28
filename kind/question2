@@ -1,0 +1,59 @@
+# Create namespaces for the scenario
+kubectl create ns web-prod
+kubectl create ns app-staging
+
+# 1. Deployments running httpd (one normal, one modifying /etc/passwd)
+kubectl create deployment apache-normal --image=httpd:alpine -n web-prod --replicas=1
+kubectl create deployment apache-suspicious --image=httpd:alpine -n web-prod -- \
+  sh -c 'while true; do touch /etc/passwd; sleep 5; done'
+
+# 2. Deployments running nginx (one normal, one launching package management)
+kubectl create deployment nginx-normal --image=nginx:alpine -n app-staging --replicas=1
+kubectl create deployment nginx-suspicious --image=nginx:alpine -n app-staging -- \
+  sh -c 'while true; do apk update >/dev/null 2>&1 || apt-get update >/dev/null 2>&1; sleep 5; done'
+
+sudo mkdir -p /opt/course/2
+sudo chmod 777 /opt/course/2
+
+# Find the name of your kind worker node (e.g., kind-worker)
+docker ps --format "table {{.Names}}\t{{.Status}}"
+
+# Enter the kind worker node shell as root
+docker exec -it kind-worker bash
+
+# Install prerequisites and Falco GPG key/repo
+apt-get update && apt-get install -y curl gnupg
+curl -fsSL https://falco.org | gpg --dearmor -o /usr/share/keyrings/falco-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/falco-archive-keyring.gpg] https://falco.org stable main" | tee /etc/apt/sources.list.d/falcosecurity.list
+
+# Install Falco without kernel module prompts (using modern_ebpf)
+apt-get update
+FALCO_FRONTEND=noninteractive apt-get install -y falco
+
+# Configure Falco to use the modern_ebpf engine
+sed -i 's/kind: kmod/kind: modern_ebpf/g' /etc/falco/falco.yaml
+
+
+cat << 'EOF' > /etc/falco/rules.d/falco_custom.yaml
+- rule: Write below etc
+  desc: An attempt to write to any file below /etc
+  condition: >
+    evt.type in (open,openat,openat2,creat) and evt.is_open_write=true and fd.name startswith /etc
+  output: >
+    File below /etc opened for writing (user=%user.name command=%proc.cmdline file=%fd.name container_id=%container.id container_name=%container.name image=%container.image.repository)
+  priority: ERROR
+  tags: [filesystem, mitre_persistence]
+
+- rule: Package management process launched
+  desc: Package management process launched inside container
+  condition: >
+    spawned_process and container and proc.name in (apt, apt-get, yum, rpm, apk)
+  output: >
+    Package management process launched (user=%user.name command=%proc.cmdline container_id=%container.id container_name=%container.name image=%container.image.repository)
+  priority: WARNING
+  tags: [process, software_deployment]
+EOF
+
+# Start Falco in the background or via systemd
+systemctl enable --now falco-modern-bpf || falco -c /etc/falco/falco.yaml -r /etc/falco/rules.d/falco_custom.yaml &
+
